@@ -1937,118 +1937,133 @@ This section traces a complete forward pass, training step, and decoding step th
 ### Notation (`minimind-3` / `minimind-3-moe` defaults)
 | Symbol | Meaning | Value / Shape in Code |
 | :--- | :--- | :--- |
-| $B, T$ | Batch size and sequence length | `bsz, seq_len` (e.g., $B=32, T \le 32768$) |
-| $d$ | Residual stream / hidden size (`hidden_size`) | `768` |
-| $L$ | Number of `MiniMindBlock` layers | `8` |
-| $H_q, H_{kv}, d_h$ | Query heads, KV heads, per-head dim (`head_dim`) | $H_q = 8, H_{kv} = 4, d_h = 96$ (`n_rep = 2`) |
-| $\|V\|$ | Vocabulary size (`vocab_size`) | `6400` |
-| $N_e, k$ | Number of MoE experts & active experts per token | $N_e = 4, k = 1$ (`minimind-3-moe`) |
+| $`B, T`$ | Batch size and sequence length | `bsz, seq_len` (e.g., $`B=32, T \le 32768`$) |
+| $`d`$ | Residual stream / hidden size (`hidden_size`) | `768` |
+| $`L`$ | Number of `MiniMindBlock` layers | `8` |
+| $`H_q, H_{kv}, d_h`$ | Query heads, KV heads, per-head dim (`head_dim`) | $`H_q = 8, H_{kv} = 4, d_h = 96`$ (`n_rep = 2`) |
+| $`\lvert V \rvert`$ | Vocabulary size (`vocab_size`) | `6400` |
+| $`N_e, k`$ | Number of MoE experts & active experts per token | $`N_e = 4, k = 1`$ (`minimind-3-moe`) |
 
 ---
 
 ### Step 1: Token Embedding & Weight Tying (`MiniMindModel` & `MiniMindForCausalLM`)
-Given integer token IDs `input_ids` $\in \{0, \dots, |V|-1\}^{B \times T}$, `MiniMindModel.forward` looks up rows in `self.embed_tokens` ($E \in \mathbb{R}^{|V| \times d}$) and applies dropout:
+Given integer token IDs `input_ids` $`\in \{0, \dots, |V|-1\}^{B \times T}`$, `MiniMindModel.forward` looks up rows in `self.embed_tokens` ($`E \in \mathbb{R}^{|V| \times d}`$) and applies dropout:
 
-$$H^{(0)} = \text{Dropout}(E[x]) \in \mathbb{R}^{B \times T \times d}$$
+```math
+H^{(0)} = \text{Dropout}(E[x]) \in \mathbb{R}^{B \times T \times d}
+```
 
-When `tie_word_embeddings=True`, `MiniMindForCausalLM` shares the exact same matrix between `embed_tokens.weight` and `lm_head.weight`, reducing parameter count by $|V| \times d = 6400 \times 768 \approx 4.9\text{M}$ parameters.
+When `tie_word_embeddings=True`, `MiniMindForCausalLM` shares the exact same matrix between `embed_tokens.weight` and `lm_head.weight`, reducing parameter count by $`|V| \times d = 6400 \times 768 \approx 4.9\text{M}`$ parameters.
 
 ---
 
 ### Step 2: Pre-Normalization (`RMSNorm`)
-Before every attention and MLP sub-layer (and once after the final block), `MiniMindBlock` applies `RMSNorm`. Unlike LayerNorm, it does not subtract the mean—it only divides by the root-mean-square magnitude and scales by learnable gain $\gamma \in \mathbb{R}^d$:
+Before every attention and MLP sub-layer (and once after the final block), `MiniMindBlock` applies `RMSNorm`. Unlike LayerNorm, it does not subtract the mean—it only divides by the root-mean-square magnitude and scales by learnable gain $`\gamma \in \mathbb{R}^d`$:
 
-$$\text{RMSNorm}(x) = \frac{x}{\sqrt{\frac{1}{d}\sum_{i=1}^{d} x_i^2 + \epsilon}} \odot \gamma$$
+```math
+\text{RMSNorm}(x) = \frac{x}{\sqrt{\frac{1}{d}\sum_{i=1}^{d} x_i^2 + \epsilon}} \odot \gamma
+```
 
-*Worked example ($d=4, \gamma=[1,1,1,1], \epsilon \approx 0$):* For $x = [1.0, -1.0, 2.0, 0.0]$, $\text{RMS}(x) = \sqrt{(1+1+4+0)/4} = \sqrt{1.5} \approx 1.225$, giving $\text{RMSNorm}(x) \approx [0.816, -0.816, 1.633, 0.0]$.
+*Worked example ($`d=4, \gamma=[1,1,1,1], \epsilon \approx 0`$):* For $`x = [1.0, -1.0, 2.0, 0.0]`$, $`\text{RMS}(x) = \sqrt{(1+1+4+0)/4} = \sqrt{1.5} \approx 1.225`$, giving $`\text{RMSNorm}(x) \approx [0.816, -0.816, 1.633, 0.0]`$.
 
 ---
 
 ### Step 3: QK-Norm & Rotary Position Embeddings (`Attention.forward`)
-Inside `Attention.forward`, normalized hidden states $u \in \mathbb{R}^{B \times T \times d}$ are projected without bias into queries, keys, and values, then reshaped into heads:
+Inside `Attention.forward`, normalized hidden states $`u \in \mathbb{R}^{B \times T \times d}`$ are projected without bias into queries, keys, and values, then reshaped into heads:
 
-$$Q = u W_Q \in \mathbb{R}^{B \times T \times H_q \times d_h}, \qquad K = u W_K,\; V = u W_V \in \mathbb{R}^{B \times T \times H_{kv} \times d_h}$$
+```math
+Q = u W_Q \in \mathbb{R}^{B \times T \times H_q \times d_h}, \qquad K = u W_K,\; V = u W_V \in \mathbb{R}^{B \times T \times H_{kv} \times d_h}
+```
 
 1. **QK-Norm (`self.q_norm`, `self.k_norm`):** Each head's query and key vectors are RMS-normalized along `head_dim` *before* RoPE, stabilizing attention logits at scale.
-2. **RoPE (`apply_rotary_pos_emb`):** Using precomputed buffers `(freqs_cos, freqs_sin)` sliced at `[start_pos : start_pos + T]`, each pair of dimensions $(x_j, x_{j + d_h/2})$ is rotated by angle $m\theta_j$ (where $\theta_j = b^{-2j/d_h}$ with base $b = 10^6$, `rope_theta`):
+2. **RoPE (`apply_rotary_pos_emb`):** Using precomputed buffers `(freqs_cos, freqs_sin)` sliced at `[start_pos : start_pos + T]`, each pair of dimensions $`(x_j, x_{j + d_h/2})`$ is rotated by angle $`m\theta_j`$ (where $`\theta_j = b^{-2j/d_h}`$ with base $`b = 10^6`$, `rope_theta`):
 
 ```math
 \begin{pmatrix} x'_{j} \\ x'_{j + d_h/2} \end{pmatrix} = \begin{pmatrix} \cos(m\theta_j) & -\sin(m\theta_j) \\ \sin(m\theta_j) & \cos(m\theta_j) \end{pmatrix} \begin{pmatrix} x_{j} \\ x_{j + d_h/2} \end{pmatrix}
 ```
 
-   *Worked example ($m=1, m\theta_0=30^\circ$):* Rotating $(1.0, 0.0)$ yields $(0.866, 0.5)$. Because $R(m\theta)^\top R(n\theta) = R((n-m)\theta)$, the attention dot product $q_m^\top k_n$ depends only on relative distance $n - m$.
+   *Worked example ($`m=1, m\theta_0=30^\circ`$):* Rotating $`(1.0, 0.0)`$ yields $`(0.866, 0.5)`$. Because $`R(m\theta)^\top R(n\theta) = R((n-m)\theta)`$, the attention dot product $`q_m^\top k_n`$ depends only on relative distance $`n - m`$.
 
 ---
 
 ### Step 4: Grouped-Query Attention & Causal Masking (`repeat_kv`, `Attention.forward`)
-If `past_key_value` is present (during cached decoding), new $(K, V)$ are concatenated along the sequence axis (`dim=1`). Next, `repeat_kv` repeats each of the $H_{kv}=4$ KV heads `n_rep = 2` times to match $H_q = 8$, cutting KV-cache memory in half.
+If `past_key_value` is present (during cached decoding), new $`(K, V)`$ are concatenated along the sequence axis (`dim=1`). Next, `repeat_kv` repeats each of the $`H_{kv}=4`$ KV heads `n_rep = 2` times to match $`H_q = 8`$, cutting KV-cache memory in half.
 
-Attention computes scaled dot products with a causal upper-triangular mask $M_{\text{causal}}$ (via `F.scaled_dot_product_attention` or the explicit fallback):
+Attention computes scaled dot products with a causal upper-triangular mask $`M_{\text{causal}}`$ (via `F.scaled_dot_product_attention` or the explicit fallback):
 
-$$\text{Attn}(Q, K, V) = \text{Dropout}\left(\text{softmax}\left(\frac{Q K^\top}{\sqrt{d_h}} + M_{\text{causal}}\right)\right) V, \qquad M_{ij} = \begin{cases} 0 & i \ge j \\ -\infty & i < j \end{cases}$$
+```math
+\text{Attn}(Q, K, V) = \text{Dropout}\left(\text{softmax}\left(\frac{Q K^\top}{\sqrt{d_h}} + M_{\text{causal}}\right)\right) V, \qquad M_{ij} = \begin{cases} 0 & i \ge j \\ -\infty & i < j \end{cases}
+```
 
-*Worked example ($T=2, d_h=2$):* For $Q = \begin{bmatrix} 1.0 & 0.0 \\ 0.5 & 1.0 \end{bmatrix}, K = \begin{bmatrix} 1.0 & 0.5 \\ 0.0 & 1.0 \end{bmatrix}, V = \begin{bmatrix} 0.2 & 0.8 \\ 0.6 & 0.4 \end{bmatrix}$:
+*Worked example ($`T=2, d_h=2`$):* For $`Q = \begin{bmatrix} 1.0 & 0.0 \\ 0.5 & 1.0 \end{bmatrix}, K = \begin{bmatrix} 1.0 & 0.5 \\ 0.0 & 1.0 \end{bmatrix}, V = \begin{bmatrix} 0.2 & 0.8 \\ 0.6 & 0.4 \end{bmatrix}`$:
 
-$$\frac{QK^\top}{\sqrt{2}} + M_{\text{causal}} \approx \begin{bmatrix} 0.707 & -\infty \\ 0.707 & 0.707 \end{bmatrix} \xrightarrow{\text{row softmax}} A = \begin{bmatrix} 1.0 & 0.0 \\ 0.5 & 0.5 \end{bmatrix} \implies AV = \begin{bmatrix} 0.2 & 0.8 \\ 0.4 & 0.6 \end{bmatrix}$$
+```math
+\frac{QK^\top}{\sqrt{2}} + M_{\text{causal}} \approx \begin{bmatrix} 0.707 & -\infty \\ 0.707 & 0.707 \end{bmatrix} \xrightarrow{\text{row softmax}} A = \begin{bmatrix} 1.0 & 0.0 \\ 0.5 & 0.5 \end{bmatrix} \implies AV = \begin{bmatrix} 0.2 & 0.8 \\ 0.4 & 0.6 \end{bmatrix}
+```
 
-Finally, all $H_q$ heads are concatenated back to $(B, T, d)$ and projected by `o_proj` ($W_O$) into the residual stream: $H' = H + \text{Attn}(\text{RMSNorm}(H))$.
+Finally, all $`H_q`$ heads are concatenated back to $`(B, T, d)`$ and projected by `o_proj` ($`W_O`$) into the residual stream: $`H' = H + \text{Attn}(\text{RMSNorm}(H))`$.
 
 ---
 
 ### Step 5: Feed-Forward Network — Dense SwiGLU vs. MoE (`FeedForward` / `MOEFeedForward`)
 
 #### Option A: Dense SwiGLU (`FeedForward`)
-After a second pre-norm $u' = \text{RMSNorm}(H')$, `FeedForward` uses two parallel projections (`gate_proj`, `up_proj`) combined elementwise via $\text{SiLU}(z) = z \cdot \sigma(z)$ and projected back by `down_proj`:
+After a second pre-norm $`u' = \text{RMSNorm}(H')`$, `FeedForward` uses two parallel projections (`gate_proj`, `up_proj`) combined elementwise via $`\text{SiLU}(z) = z \cdot \sigma(z)`$ and projected back by `down_proj`:
 
-$$\text{SwiGLU}(u') = \big(\text{SiLU}(u' W_{\text{gate}}) \odot (u' W_{\text{up}})\big) W_{\text{down}}$$
+```math
+\text{SwiGLU}(u') = \big(\text{SiLU}(u' W_{\text{gate}}) \odot (u' W_{\text{up}})\big) W_{\text{down}}
+```
 
-*Worked example:* If $u' W_{\text{gate}} = [2.0, -1.0]$ and $u' W_{\text{up}} = [1.5, 3.0]$, then $\text{SiLU}(2.0) \approx 1.762$ and $\text{SiLU}(-1.0) \approx -0.269$, giving $[1.762 \times 1.5, -0.269 \times 3.0] = [2.643, -0.807]$ before $W_{\text{down}}$.
+*Worked example:* If $`u' W_{\text{gate}} = [2.0, -1.0]`$ and $`u' W_{\text{up}} = [1.5, 3.0]`$, then $`\text{SiLU}(2.0) \approx 1.762`$ and $`\text{SiLU}(-1.0) \approx -0.269`$, giving $`[1.762 \times 1.5, -0.269 \times 3.0] = [2.643, -0.807]`$ before $`W_{\text{down}}`$.
 
 #### Option B: Sparse Mixture-of-Experts (`MOEFeedForward`, `4 experts / top-1`)
-Flattening $(B, T, d) \to (BT, d)$, a linear router `self.gate` ($W_g \in \mathbb{R}^{d \times N_e}$) produces expert probabilities $p = \text{softmax}(x W_g)$, and `torch.topk` picks the top-$k$ experts:
+Flattening $`(B, T, d) \to (BT, d)`$, a linear router `self.gate` ($`W_g \in \mathbb{R}^{d \times N_e}`$) produces expert probabilities $`p = \text{softmax}(x W_g)`$, and `torch.topk` picks the top-$`k`$ experts:
 
-$$y = \sum_{i \in \text{TopK}(p, k)} w_i\, E_i(x)$$
+```math
+y = \sum_{i \in \text{TopK}(p, k)} w_i\, E_i(x)
+```
 
-- **Top-1 Straight-Through Estimator (`k=1`):** In `MOEFeedForward.forward`, MiniMind sets `topk_weight = top1 - top1.detach() + 1.0`. In the **forward pass**, the weight is exactly $1.0$ (so the selected expert's output is unattenuated), while in the **backward pass**, $\nabla w_1 = \nabla \text{top1}$ so the router still receives gradients.
-- **Load-Balancing Auxiliary Loss (`self.aux_loss`):** Prevents router collapse (all tokens picking one expert). Let $f_i$ be the fraction of tokens routed to expert $i$ (`load`) and $\bar{p}_i$ be the mean router probability for expert $i$ (`scores.mean(0)`):
+- **Top-1 Straight-Through Estimator (`k=1`):** In `MOEFeedForward.forward`, MiniMind sets `topk_weight = top1 - top1.detach() + 1.0`. In the **forward pass**, the weight is exactly $`1.0`$ (so the selected expert's output is unattenuated), while in the **backward pass**, $`\nabla w_1 = \nabla \text{top1}`$ so the router still receives gradients.
+- **Load-Balancing Auxiliary Loss (`self.aux_loss`):** Prevents router collapse (all tokens picking one expert). Let $`f_i`$ be the fraction of tokens routed to expert $`i`$ (`load`) and $`\bar{p}_i`$ be the mean router probability for expert $`i`$ (`scores.mean(0)`):
 
 ```math
 \mathcal{L}_{\text{aux}} = \alpha_{\text{aux}} \cdot N_e \sum_{i=1}^{N_e} f_i \, \bar{p}_i
 ```
 
-  *Worked example ($N_e=4, k=1$):* If $x W_g = [0.2, 2.1, -0.5, 0.4]$, then $p \approx [0.10, 0.71, 0.05, 0.14]$; only expert $E_1(x)$ runs on this token.
+  *Worked example ($`N_e=4, k=1`$):* If $`x W_g = [0.2, 2.1, -0.5, 0.4]`$, then $`p \approx [0.10, 0.71, 0.05, 0.14]`$; only expert $`E_1(x)`$ runs on this token.
 
 ---
 
 ### Step 6: Output Projection & Shifted Cross-Entropy Loss (`MiniMindForCausalLM.forward`)
-After $L=8$ `MiniMindBlock` layers and final `self.norm`, `lm_head` produces logits $Z \in \mathbb{R}^{B \times T \times |V|}$. To compute next-token prediction loss, logits at positions $0 \dots T-2$ are aligned with targets at positions $1 \dots T-1$ (`x = logits[..., :-1, :]`, `y = labels[..., 1:]`), ignoring masked tokens (`ignore_index=-100`, used in SFT to mask user prompts):
+After $`L=8`$ `MiniMindBlock` layers and final `self.norm`, `lm_head` produces logits $`Z \in \mathbb{R}^{B \times T \times |V|}`$. To compute next-token prediction loss, logits at positions $`0 \dots T-2`$ are aligned with targets at positions $`1 \dots T-1`$ (`x = logits[..., :-1, :]`, `y = labels[..., 1:]`), ignoring masked tokens (`ignore_index=-100`, used in SFT to mask user prompts):
 
-$$\mathcal{L}_{\text{CE}} = -\frac{1}{|\mathcal{M}|} \sum_{(b,t) \in \mathcal{M}} \log \frac{\exp(Z_{b,t,\, y_{b,t+1}})}{\sum_{v=1}^{|V|} \exp(Z_{b,t,v})}$$
+```math
+\mathcal{L}_{\text{CE}} = -\frac{1}{|\mathcal{M}|} \sum_{(b,t) \in \mathcal{M}} \log \frac{\exp(Z_{b,t,\, y_{b,t+1}})}{\sum_{v=1}^{|V|} \exp(Z_{b,t,v})}
+```
 
 ---
 
 ### Step 7: Training Loop (`trainer/train_pretrain.py` & `trainer/train_lora.py`)
 1. **Total Loss & Gradient Accumulation:** `loss = (res.loss + res.aux_loss) / args.accumulation_steps`, followed by `scaler.scale(loss).backward()`.
 2. **Gradient Clipping & Optimizer Step:** Every `accumulation_steps`, gradients are unscaled, clipped to global norm `args.grad_clip = 1.0` (`clip_grad_norm_`), and updated via `AdamW` with a cosine-annealed learning rate (`get_lr`).
-3. **LoRA Variant (`model/model_lora.py`):** Wraps target `nn.Linear` layers so $W_0$ stays frozen and only low-rank matrices $A \in \mathbb{R}^{r \times d_{\text{in}}}$, $B \in \mathbb{R}^{d_{\text{out}} \times r}$ train:
+3. **LoRA Variant (`model/model_lora.py`):** Wraps target `nn.Linear` layers so $`W_0`$ stays frozen and only low-rank matrices $`A \in \mathbb{R}^{r \times d_{\text{in}}}`$, $`B \in \mathbb{R}^{d_{\text{out}} \times r}`$ train:
 
 ```math
 h = W_0 x + \frac{\alpha}{r} B A x
 ```
 
-   *Worked example ($d=4, r=1, \alpha=2$):* With $x = [1.0, 2.0, 0.0, -1.0]^\top$, $A = [0.5, 0.5, 0.0, 0.0]$, $B = [1.0, -1.0, 0.5, 0.0]^\top$, $Ax = 1.5$ and $\frac{\alpha}{r}B(Ax) = [3.0, -3.0, 1.5, 0.0]^\top$.
+   *Worked example ($`d=4, r=1, \alpha=2`$):* With $`x = [1.0, 2.0, 0.0, -1.0]^\top`$, $`A = [0.5, 0.5, 0.0, 0.0]`$, $`B = [1.0, -1.0, 0.5, 0.0]^\top`$, $`Ax = 1.5`$ and $`\frac{\alpha}{r}B(Ax) = [3.0, -3.0, 1.5, 0.0]^\top`$.
 
 ---
 
 ### Step 8: Autoregressive Decoding (`MiniMindForCausalLM.generate`)
-During inference, `generate` processes only the new tokens (`input_ids[:, past_len:]`) using `past_key_values` (KV cache), takes the last-step logits $z = Z_{:, -1}$, and applies four sequential transforms before sampling:
-1. **Temperature:** $z \leftarrow z / \tau$ (`temperature`, sharper as $\tau \to 0$).
+During inference, `generate` processes only the new tokens (`input_ids[:, past_len:]`) using `past_key_values` (KV cache), takes the last-step logits $`z = Z_{:, -1}`$, and applies four sequential transforms before sampling:
+1. **Temperature:** $`z \leftarrow z / \tau`$ (`temperature`, sharper as $`\tau \to 0`$).
 2. **Repetition Penalty:** Positive logits of already-seen tokens are divided by `repetition_penalty`; negative logits are multiplied by it.
-3. **Top-$k$ & Top-$p$ (Nucleus) Filtering:** Sets logits outside the top-$k$ or outside the smallest cumulative-probability set $\sum p \le p_{\text{top}}$ to $-\infty$.
-4. **Sampling:** Draws $x_{\text{next}} \sim \text{softmax}(z)$ via `torch.multinomial` until `eos_token_id` (`2`) is reached.
+3. **Top-$`k`$ & Top-$`p`$ (Nucleus) Filtering:** Sets logits outside the top-$`k`$ or outside the smallest cumulative-probability set $`\sum p \le p_{\text{top}}`$ to $`-\infty`$.
+4. **Sampling:** Draws $`x_{\text{next}} \sim \text{softmax}(z)`$ via `torch.multinomial` until `eos_token_id` (`2`) is reached.
 
 ---
-
 # 📌 Acknowledgments
 
 > [!NOTE]
