@@ -599,19 +599,34 @@ MiniMind训练数据集下载地址： [ModelScope](https://www.modelscope.cn/da
 <summary>核心结构与训练公式（RMSNorm / SwiGLU / RoPE / GQA / MoE / LoRA）</summary>
 
 - **RMSNorm：**
-$$\text{RMSNorm}(x) = \frac{x}{\sqrt{\frac{1}{d}\sum_{i=1}^{d} x_i^2 + \epsilon}} \odot \gamma$$
+
+```math
+\text{RMSNorm}(x) = \frac{x}{\sqrt{\frac{1}{d}\sum_{i=1}^{d} x_i^2 + \epsilon}} \odot \gamma
+```
 
 - **SwiGLU 前馈网络：**
-$$\text{SwiGLU}(x) = \big(\text{SiLU}(x W_{\text{gate}}) \odot (x W_{\text{up}})\big) W_{\text{down}}, \qquad \text{SiLU}(u) = u \cdot \sigma(u)$$
+
+```math
+\text{SwiGLU}(x) = \big(\text{SiLU}(x W_{\text{gate}}) \odot (x W_{\text{up}})\big) W_{\text{down}}, \qquad \text{SiLU}(u) = u \cdot \sigma(u)
+```
 
 - **RoPE 旋转位置编码：** 对每对维度 $(x_{2i}, x_{2i+1})$ 按位置 $m$ 与频率 $\theta_i = \text{base}^{-2i/d}$ 旋转：
-$$\begin{pmatrix} x'_{2i} \\ x'_{2i+1} \end{pmatrix} = \begin{pmatrix} \cos(m\theta_i) & -\sin(m\theta_i) \\ \sin(m\theta_i) & \cos(m\theta_i) \end{pmatrix} \begin{pmatrix} x_{2i} \\ x_{2i+1} \end{pmatrix}$$
+
+```math
+\begin{pmatrix} x'_{2i} \\ x'_{2i+1} \end{pmatrix} = \begin{pmatrix} \cos(m\theta_i) & -\sin(m\theta_i) \\ \sin(m\theta_i) & \cos(m\theta_i) \end{pmatrix} \begin{pmatrix} x_{2i} \\ x_{2i+1} \end{pmatrix}
+```
 
 - **MoE 路由（Top-$k$）：**
-$$p = \text{softmax}(x W_g), \qquad y = \sum_{i \in \text{TopK}(p, k)} \frac{p_i}{\sum_{j \in \text{TopK}(p, k)} p_j}\, E_i(x)$$
+
+```math
+p = \text{softmax}(x W_g), \qquad y = \sum_{i \in \text{TopK}(p, k)} \frac{p_i}{\sum_{j \in \text{TopK}(p, k)} p_j}\, E_i(x)
+```
 
 - **LoRA 低秩微调：** 冻结原权重 $W_0 \in \mathbb{R}^{d_{\text{out}} \times d_{\text{in}}}$，仅训练低秩旁路 $B A$（$r \ll \min(d_{\text{in}}, d_{\text{out}})$）：
-$$h = W_0 x + \frac{\alpha}{r} B A x$$
+
+```math
+h = W_0 x + \frac{\alpha}{r} B A x
+```
 
 </details>
 

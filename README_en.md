@@ -1949,7 +1949,7 @@ This section traces a complete forward pass, training step, and decoding step th
 ### Step 1: Token Embedding & Weight Tying (`MiniMindModel` & `MiniMindForCausalLM`)
 Given integer token IDs `input_ids` $\in \{0, \dots, |V|-1\}^{B \times T}$, `MiniMindModel.forward` looks up rows in `self.embed_tokens` ($E \in \mathbb{R}^{|V| \times d}$) and applies dropout:
 
-$$H^{(0)} = \text{Dropout}(E[\text{input\_ids}]) \in \mathbb{R}^{B \times T \times d}$$
+$$H^{(0)} = \text{Dropout}(E[x]) \in \mathbb{R}^{B \times T \times d}$$
 
 When `tie_word_embeddings=True`, `MiniMindForCausalLM` shares the exact same matrix between `embed_tokens.weight` and `lm_head.weight`, reducing parameter count by $|V| \times d = 6400 \times 768 \approx 4.9\text{M}$ parameters.
 
@@ -1970,8 +1970,12 @@ Inside `Attention.forward`, normalized hidden states $u \in \mathbb{R}^{B \times
 $$Q = u W_Q \in \mathbb{R}^{B \times T \times H_q \times d_h}, \qquad K = u W_K,\; V = u W_V \in \mathbb{R}^{B \times T \times H_{kv} \times d_h}$$
 
 1. **QK-Norm (`self.q_norm`, `self.k_norm`):** Each head's query and key vectors are RMS-normalized along `head_dim` *before* RoPE, stabilizing attention logits at scale.
-2. **RoPE (`apply_rotary_pos_emb`):** Using precomputed buffers `(freqs_cos, freqs_sin)` sliced at `[start_pos : start_pos + T]`, each pair of dimensions $(x_j, x_{j + d_h/2})$ is rotated by angle $m\theta_j$ (where $\theta_j = \text{rope\_theta}^{-2j/d_h}$):
-   $$\begin{pmatrix} x'_{j} \\ x'_{j + d_h/2} \end{pmatrix} = \begin{pmatrix} \cos(m\theta_j) & -\sin(m\theta_j) \\ \sin(m\theta_j) & \cos(m\theta_j) \end{pmatrix} \begin{pmatrix} x_{j} \\ x_{j + d_h/2} \end{pmatrix}$$
+2. **RoPE (`apply_rotary_pos_emb`):** Using precomputed buffers `(freqs_cos, freqs_sin)` sliced at `[start_pos : start_pos + T]`, each pair of dimensions $(x_j, x_{j + d_h/2})$ is rotated by angle $m\theta_j$ (where $\theta_j = b^{-2j/d_h}$ with base $b = 10^6$, `rope_theta`):
+
+```math
+\begin{pmatrix} x'_{j} \\ x'_{j + d_h/2} \end{pmatrix} = \begin{pmatrix} \cos(m\theta_j) & -\sin(m\theta_j) \\ \sin(m\theta_j) & \cos(m\theta_j) \end{pmatrix} \begin{pmatrix} x_{j} \\ x_{j + d_h/2} \end{pmatrix}
+```
+
    *Worked example ($m=1, m\theta_0=30^\circ$):* Rotating $(1.0, 0.0)$ yields $(0.866, 0.5)$. Because $R(m\theta)^\top R(n\theta) = R((n-m)\theta)$, the attention dot product $q_m^\top k_n$ depends only on relative distance $n - m$.
 
 ---
@@ -1984,6 +1988,7 @@ Attention computes scaled dot products with a causal upper-triangular mask $M_{\
 $$\text{Attn}(Q, K, V) = \text{Dropout}\!\left(\text{softmax}\!\left(\frac{Q K^\top}{\sqrt{d_h}} + M_{\text{causal}}\right)\right) V, \qquad M_{ij} = \begin{cases} 0 & i \ge j \\ -\infty & i < j \end{cases}$$
 
 *Worked example ($T=2, d_h=2$):* For $Q = \begin{bmatrix} 1.0 & 0.0 \\ 0.5 & 1.0 \end{bmatrix}, K = \begin{bmatrix} 1.0 & 0.5 \\ 0.0 & 1.0 \end{bmatrix}, V = \begin{bmatrix} 0.2 & 0.8 \\ 0.6 & 0.4 \end{bmatrix}$:
+
 $$\frac{QK^\top}{\sqrt{2}} + M_{\text{causal}} \approx \begin{bmatrix} 0.707 & -\infty \\ 0.707 & 0.707 \end{bmatrix} \xrightarrow{\text{row softmax}} A = \begin{bmatrix} 1.0 & 0.0 \\ 0.5 & 0.5 \end{bmatrix} \implies AV = \begin{bmatrix} 0.2 & 0.8 \\ 0.4 & 0.6 \end{bmatrix}$$
 
 Finally, all $H_q$ heads are concatenated back to $(B, T, d)$ and projected by `o_proj` ($W_O$) into the residual stream: $H' = H + \text{Attn}(\text{RMSNorm}(H))$.
@@ -2006,7 +2011,11 @@ $$y = \sum_{i \in \text{TopK}(p, k)} w_i\, E_i(x)$$
 
 - **Top-1 Straight-Through Estimator (`k=1`):** In `MOEFeedForward.forward`, MiniMind sets `topk_weight = top1 - top1.detach() + 1.0`. In the **forward pass**, the weight is exactly $1.0$ (so the selected expert's output is unattenuated), while in the **backward pass**, $\nabla w_1 = \nabla \text{top1}$ so the router still receives gradients.
 - **Load-Balancing Auxiliary Loss (`self.aux_loss`):** Prevents router collapse (all tokens picking one expert). Let $f_i$ be the fraction of tokens routed to expert $i$ (`load`) and $\bar{p}_i$ be the mean router probability for expert $i$ (`scores.mean(0)`):
-  $$\mathcal{L}_{\text{aux}} = \alpha_{\text{aux}} \cdot N_e \sum_{i=1}^{N_e} f_i \, \bar{p}_i$$
+
+```math
+\mathcal{L}_{\text{aux}} = \alpha_{\text{aux}} \cdot N_e \sum_{i=1}^{N_e} f_i \, \bar{p}_i
+```
+
   *Worked example ($N_e=4, k=1$):* If $x W_g = [0.2, 2.1, -0.5, 0.4]$, then $p \approx [0.10, 0.71, 0.05, 0.14]$; only expert $E_1(x)$ runs on this token.
 
 ---
@@ -2022,7 +2031,11 @@ $$\mathcal{L}_{\text{CE}} = -\frac{1}{|\mathcal{M}|} \sum_{(b,t) \in \mathcal{M}
 1. **Total Loss & Gradient Accumulation:** `loss = (res.loss + res.aux_loss) / args.accumulation_steps`, followed by `scaler.scale(loss).backward()`.
 2. **Gradient Clipping & Optimizer Step:** Every `accumulation_steps`, gradients are unscaled, clipped to global norm `args.grad_clip = 1.0` (`clip_grad_norm_`), and updated via `AdamW` with a cosine-annealed learning rate (`get_lr`).
 3. **LoRA Variant (`model/model_lora.py`):** Wraps target `nn.Linear` layers so $W_0$ stays frozen and only low-rank matrices $A \in \mathbb{R}^{r \times d_{\text{in}}}$, $B \in \mathbb{R}^{d_{\text{out}} \times r}$ train:
-   $$h = W_0 x + \frac{\alpha}{r} B A x$$
+
+```math
+h = W_0 x + \frac{\alpha}{r} B A x
+```
+
    *Worked example ($d=4, r=1, \alpha=2$):* With $x = [1.0, 2.0, 0.0, -1.0]^\top$, $A = [0.5, 0.5, 0.0, 0.0]$, $B = [1.0, -1.0, 0.5, 0.0]^\top$, $Ax = 1.5$ and $\frac{\alpha}{r}B(Ax) = [3.0, -3.0, 1.5, 0.0]^\top$.
 
 ---
