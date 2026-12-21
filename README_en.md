@@ -1940,9 +1940,9 @@ This section traces a complete forward pass, training step, and decoding step th
 | $B, T$ | Batch size and sequence length | `bsz, seq_len` (e.g., $B=32, T \le 32768$) |
 | $d$ | Residual stream / hidden size (`hidden_size`) | `768` |
 | $L$ | Number of `MiniMindBlock` layers | `8` |
-| $H_q, H_{kv}, d_h$ | Query heads, KV heads, per-head dim (`head_dim`) | $H_q = 8,\; H_{kv} = 4,\; d_h = 96$ (`n_rep = 2`) |
+| $H_q, H_{kv}, d_h$ | Query heads, KV heads, per-head dim (`head_dim`) | $H_q = 8, H_{kv} = 4, d_h = 96$ (`n_rep = 2`) |
 | $\|V\|$ | Vocabulary size (`vocab_size`) | `6400` |
-| $N_e, k$ | Number of MoE experts & active experts per token | $N_e = 4,\; k = 1$ (`minimind-3-moe`) |
+| $N_e, k$ | Number of MoE experts & active experts per token | $N_e = 4, k = 1$ (`minimind-3-moe`) |
 
 ---
 
@@ -1985,7 +1985,7 @@ If `past_key_value` is present (during cached decoding), new $(K, V)$ are concat
 
 Attention computes scaled dot products with a causal upper-triangular mask $M_{\text{causal}}$ (via `F.scaled_dot_product_attention` or the explicit fallback):
 
-$$\text{Attn}(Q, K, V) = \text{Dropout}\!\left(\text{softmax}\!\left(\frac{Q K^\top}{\sqrt{d_h}} + M_{\text{causal}}\right)\right) V, \qquad M_{ij} = \begin{cases} 0 & i \ge j \\ -\infty & i < j \end{cases}$$
+$$\text{Attn}(Q, K, V) = \text{Dropout}\left(\text{softmax}\left(\frac{Q K^\top}{\sqrt{d_h}} + M_{\text{causal}}\right)\right) V, \qquad M_{ij} = \begin{cases} 0 & i \ge j \\ -\infty & i < j \end{cases}$$
 
 *Worked example ($T=2, d_h=2$):* For $Q = \begin{bmatrix} 1.0 & 0.0 \\ 0.5 & 1.0 \end{bmatrix}, K = \begin{bmatrix} 1.0 & 0.5 \\ 0.0 & 1.0 \end{bmatrix}, V = \begin{bmatrix} 0.2 & 0.8 \\ 0.6 & 0.4 \end{bmatrix}$:
 
@@ -2002,7 +2002,7 @@ After a second pre-norm $u' = \text{RMSNorm}(H')$, `FeedForward` uses two parall
 
 $$\text{SwiGLU}(u') = \big(\text{SiLU}(u' W_{\text{gate}}) \odot (u' W_{\text{up}})\big) W_{\text{down}}$$
 
-*Worked example:* If $u' W_{\text{gate}} = [2.0, -1.0]$ and $u' W_{\text{up}} = [1.5, 3.0]$, then $\text{SiLU}(2.0) \approx 1.762$ and $\text{SiLU}(-1.0) \approx -0.269$, giving $[1.762 \times 1.5,\; -0.269 \times 3.0] = [2.643, -0.807]$ before $W_{\text{down}}$.
+*Worked example:* If $u' W_{\text{gate}} = [2.0, -1.0]$ and $u' W_{\text{up}} = [1.5, 3.0]$, then $\text{SiLU}(2.0) \approx 1.762$ and $\text{SiLU}(-1.0) \approx -0.269$, giving $[1.762 \times 1.5, -0.269 \times 3.0] = [2.643, -0.807]$ before $W_{\text{down}}$.
 
 #### Option B: Sparse Mixture-of-Experts (`MOEFeedForward`, `4 experts / top-1`)
 Flattening $(B, T, d) \to (BT, d)$, a linear router `self.gate` ($W_g \in \mathbb{R}^{d \times N_e}$) produces expert probabilities $p = \text{softmax}(x W_g)$, and `torch.topk` picks the top-$k$ experts:
